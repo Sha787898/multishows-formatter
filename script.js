@@ -131,7 +131,11 @@ function extractEpisodeKey(filename) {
 
 // Clean Title Logic
 function cleanTitle(filename) {
-    if (!filename) return { baseName: "pack files", displayName: "pack files", year: null };
+    if (!filename) return { baseName: "pack files", displayName: "Pack Files", year: null };
+
+    if (/^pack\s*files/i.test(filename.trim())) {
+        return { baseName: "packfiles", displayName: "Pack Files", year: null };
+    }
 
     let clean = filename
         .replace(/^.*?My Files:\s*/i, '')
@@ -271,7 +275,7 @@ function parseFilename(filename, url, totalAvcPackSizeGB = 0) {
     let resBitHdrCodec = [res, bit, hqTag, hdr, codec].filter(Boolean).join(" ");
 
     // PACK File Logic
-    let isPack = /pack/i.test(filename) || /pack/i.test(url);
+    let isPack = /\/pack\/|\[PACK\]|\bpack\b/i.test(filename) || /\/pack\//i.test(url);
     if (isPack) {
         let packSize = totalAvcPackSizeGB > 0 ? ` [${totalAvcPackSizeGB.toFixed(2)} GB]` : sizeStr;
         return `${resBitHdrCodec} • ${source}${packSize} [PACK]`.replace(/\s+/g, ' ').trim();
@@ -280,6 +284,12 @@ function parseFilename(filename, url, totalAvcPackSizeGB = 0) {
     // Normal Download Links
     let finalLabel = resBitHdrCodec ? `${resBitHdrCodec} • ${source}` : source;
     return `${finalLabel}${sizeStr}`.replace(/\s+/g, ' ').trim();
+}
+
+function parseFormattedBlockLine(line) {
+    const match = line.match(/^(https?:\/\/\S+)\s+"([^"]+)"$/);
+    if (!match) return null;
+    return { url: match[1], label: match[2] };
 }
 
 function processInput() {
@@ -293,8 +303,35 @@ function processInput() {
     let entries = [];
     let currentText = "";
     let lastFileText = "";
+    let activeHeaderTitle = "";
+    let activeHeaderEp = "";
 
     for (let line of lines) {
+        // Support already-formatted blocks too (e.g., `The Substitute -S01E01`)
+        const headerMatch = line.match(/^`(.+?)\s+-(S\d{2}E\d{2,4}|E\d{2,4}|GENERAL)`$/i);
+        if (headerMatch) {
+            activeHeaderTitle = headerMatch[1].trim();
+            activeHeaderEp = headerMatch[2].toUpperCase();
+            continue;
+        }
+
+        if (line === '---' || line === '`') {
+            continue;
+        }
+
+        const formattedItem = parseFormattedBlockLine(line.replace(/^`|`$/g, ''));
+        if (formattedItem) {
+            const syntheticFile = `${activeHeaderTitle || 'Show'} - ${activeHeaderEp || 'GENERAL'} ${formattedItem.label}`;
+            entries.push({
+                file: syntheticFile,
+                url: formattedItem.url,
+                presetLabel: formattedItem.label,
+                forcedTitle: activeHeaderTitle || null,
+                forcedEp: activeHeaderEp || null
+            });
+            continue;
+        }
+
         if (line.startsWith('http://') || line.startsWith('https://')) {
             let fileToUse = currentText || lastFileText;
             entries.push({ file: fileToUse, url: line });
@@ -316,77 +353,78 @@ function processInput() {
         }
     });
 
-    let isEpisodeSeries = entries.some(e => extractEpisodeKey(e.file) !== "GENERAL");
-    let resultOutput = "";
+    let epGroups = {};
+    let packGroups = {};
 
-    if (isEpisodeSeries) {
-        let epGroups = {};
+    entries.forEach(item => {
+        const isPackEntry = /\/pack\/|\[PACK\]/i.test(item.url) || /\[PACK\]/i.test(item.file) || item.forcedEp === 'GENERAL';
+        const epKey = isPackEntry ? 'GENERAL' : (item.forcedEp || extractEpisodeKey(item.file));
+        const titleObj = item.forcedTitle
+            ? {
+                baseName: item.forcedTitle.toLowerCase().replace(/[^a-z0-9]/g, ''),
+                displayName: item.forcedTitle,
+                year: null
+            }
+            : cleanTitle(item.file);
 
-        entries.forEach(item => {
-            let epKey = extractEpisodeKey(item.file);
-            let titleObj = cleanTitle(item.file);
+        const targetMap = (isPackEntry || epKey === 'GENERAL') ? packGroups : epGroups;
 
-            let matchedKey = null;
-            for (let existingKey in epGroups) {
-                let [exBase, exEp] = existingKey.split('___');
-                if (exEp === epKey) {
-                    if (exBase.startsWith(titleObj.baseName) || titleObj.baseName.startsWith(exBase)) {
-                        matchedKey = existingKey;
-                        break;
-                    }
+        let matchedKey = null;
+        for (let existingKey in targetMap) {
+            let [exBase, exEp] = existingKey.split('___');
+            if (exEp === epKey) {
+                if (exBase.startsWith(titleObj.baseName) || titleObj.baseName.startsWith(exBase)) {
+                    matchedKey = existingKey;
+                    break;
                 }
             }
+        }
 
-            let targetKey = matchedKey || `${titleObj.baseName}___${epKey}`;
+        let targetKey = matchedKey || `${titleObj.baseName}___${epKey}`;
 
-            if (!epGroups[targetKey]) {
-                epGroups[targetKey] = {
-                    title: titleObj.displayName,
-                    baseName: titleObj.baseName,
-                    hasYear: !!titleObj.year,
-                    epKey: epKey,
-                    items: []
-                };
-            } else {
-                if (titleObj.displayName.length < epGroups[targetKey].title.length) {
-                    epGroups[targetKey].title = titleObj.displayName;
-                }
-            }
-            epGroups[targetKey].items.push(item);
+        if (!targetMap[targetKey]) {
+            targetMap[targetKey] = {
+                title: titleObj.displayName,
+                baseName: titleObj.baseName,
+                epKey: epKey,
+                items: [],
+                seenUrls: new Set()
+            };
+        }
+
+        // Deduplicate identical URLs within the same block
+        if (!targetMap[targetKey].seenUrls.has(item.url)) {
+            targetMap[targetKey].seenUrls.add(item.url);
+            targetMap[targetKey].items.push(item);
+        }
+    });
+
+    const sortedEpKeys = Object.keys(epGroups).sort((a, b) => {
+        const epA = epGroups[a].epKey;
+        const epB = epGroups[b].epKey;
+        const numA = parseInt(epA.replace(/\D/g, ''), 10);
+        const numB = parseInt(epB.replace(/\D/g, ''), 10);
+        if (!isNaN(numA) && !isNaN(numB) && numA !== numB) return numA - numB;
+        return epA.localeCompare(epB);
+    });
+
+    const sortedPackKeys = Object.keys(packGroups);
+
+    const buildBlock = (group) => {
+        let block = `\`${group.title} -${group.epKey}\`\n\n\``;
+        group.items.forEach(it => {
+            let label = it.presetLabel || parseFilename(it.file, it.url, totalAvcSizeGB);
+            block += `${it.url} "${label}"\n`;
         });
+        return block.trim() + '`';
+    };
 
-        // Sort episodes numerically (e.g. E321 -> E348)
-        const sortedKeys = Object.keys(epGroups).sort((a, b) => {
-            const epA = epGroups[a].epKey;
-            const epB = epGroups[b].epKey;
-            const numA = parseInt(epA.replace(/\D/g, ''), 10);
-            const numB = parseInt(epB.replace(/\D/g, ''), 10);
-            if (!isNaN(numA) && !isNaN(numB) && numA !== numB) return numA - numB;
-            return epA.localeCompare(epB);
-        });
+    const allBlocks = [
+        ...sortedEpKeys.map(k => buildBlock(epGroups[k])),
+        ...sortedPackKeys.map(k => buildBlock(packGroups[k]))
+    ];
 
-        let epOutputs = sortedKeys.map(groupKey => {
-            let group = epGroups[groupKey];
-            let block = `\`${group.title} -${group.epKey}\`\n\n\``;
-            group.items.forEach(it => {
-                let label = parseFilename(it.file, it.url, totalAvcSizeGB);
-                block += `${it.url} "${label}"\n`;
-            });
-            return block.trim() + '`';
-        });
-
-        resultOutput = epOutputs.join('\n\n---\n\n');
-
-    } else {
-        let mainTitleObj = entries.length > 0 ? cleanTitle(entries[0].file) : { displayName: "pack files" };
-        resultOutput = `\`${mainTitleObj.displayName} -GENERAL\`\n\n\``;
-
-        entries.forEach(item => {
-            let label = parseFilename(item.file, item.url, totalAvcSizeGB);
-            resultOutput += `${item.url} "${label}"\n`;
-        });
-        resultOutput = resultOutput.trim() + '`';
-    }
+    let resultOutput = allBlocks.join('\n\n---\n\n');
 
     if (entries.length === 0) {
         warningBox.innerHTML = "⚠️ No valid links found in input!";

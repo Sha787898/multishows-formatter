@@ -105,7 +105,31 @@ function parseSizeToGB(text) {
     return unit === 'MB' ? val / 1024 : val;
 }
 
-// Robust Clean Title Logic with Smart Prefix Extraction
+// Extract Episode Number cleanly (supports S01E01, E321, and " - 321 -")
+function extractEpisodeKey(filename) {
+    if (!filename) return "GENERAL";
+
+    const sMatch = filename.match(/S\d{2}E\d{2,4}/i);
+    if (sMatch) return sMatch[0].toUpperCase();
+
+    const eMatch = filename.match(/\bE[-_\s]?(\d{2,4})\b/i);
+    if (eMatch) {
+        const num = eMatch[1].padStart(3, '0');
+        return `E${num}`;
+    }
+
+    const dashNumMatch = filename.match(/\s[-–—]\s*(\d{2,4})(?:\s+[-–—]|\s+(?:1080p|2160p|720p|4K|WEB|BD|BluRay)\b)/i);
+    if (dashNumMatch) {
+        const val = parseInt(dashNumMatch[1], 10);
+        if (val < 1900 || val > 2099) {
+            return `E${dashNumMatch[1].padStart(3, '0')}`;
+        }
+    }
+
+    return "GENERAL";
+}
+
+// Clean Title Logic
 function cleanTitle(filename) {
     if (!filename) return { baseName: "pack files", displayName: "pack files", year: null };
 
@@ -120,8 +144,8 @@ function cleanTitle(filename) {
     let titlePart = clean;
     if (yearMatch) {
         titlePart = clean.split(/(?:19|20)\d{2}/i)[0];
-    } else if (/S\d{2}/i.test(clean)) {
-        titlePart = clean.split(/S\d{2}/i)[0];
+    } else {
+        titlePart = clean.split(/S\d{2}E\d{2}|S\d{2}|\bE[-_\s]?\d{2,4}\b|\s+[-–—]\s+\d{2,4}(?:\s+[-–—]|\s+(?:1080p|2160p|720p|4K|WEB|BD|BluRay)\b)/i)[0];
     }
 
     let cleanName = titlePart
@@ -146,7 +170,13 @@ function parseFilename(filename, url, totalAvcPackSizeGB = 0) {
     const sizeStr = extractSize(filename);
 
     // Embedded / Shortened Links
-    if (url.includes('short.azonahub') || url.includes('filesforever') || url.includes('embed')) {
+    if (
+        url.includes('short.azonahub') ||
+        url.includes('filesforever') ||
+        url.includes('toxcloud') ||
+        url.includes('multiserver-player.vercel.app') ||
+        url.includes('/embed/')
+    ) {
         return `Multi Server • MultiShows${sizeStr}`;
     }
 
@@ -157,6 +187,7 @@ function parseFilename(filename, url, totalAvcPackSizeGB = 0) {
     else res = "1080p";
 
     let bit = /10bit/i.test(filename) ? "10bit" : "";
+    let hqTag = /\[HQ\]|\bHQ\b/i.test(filename) ? "HQ" : "";
 
     // Codec Detection
     let codec = "";
@@ -168,6 +199,8 @@ function parseFilename(filename, url, totalAvcPackSizeGB = 0) {
         codec = "HEVC (H.265)";
     } else if (/x264/i.test(filename)) {
         codec = "AVC (x264)";
+    } else if (/H\.?264|AVC/i.test(filename)) {
+        codec = "AVC (H.264)";
     } else {
         codec = "AVC (H.264)";
     }
@@ -179,11 +212,11 @@ function parseFilename(filename, url, totalAvcPackSizeGB = 0) {
     else if (/HDR/i.test(filename)) hdr = "HDR";
     else if (res === "2160p" || /SDR/i.test(filename)) hdr = "SDR";
 
-    // Comprehensive OTT & Source Tag Detection
+    // Source Tag Detection
     let source = "";
     if (/REMUX/i.test(filename)) {
         source = "BluRay • REMUX";
-    } else if (/BluRay|BDRip|BRRip/i.test(filename)) {
+    } else if (/BluRay|BDRip|BRRip|\bBD\b/i.test(filename)) {
         source = "BluRay";
     } else if (/(?:\b|\.)CR(?:UNCHYROLL)?(?:\b|\.)/i.test(filename)) {
         source = "CR";
@@ -235,7 +268,7 @@ function parseFilename(filename, url, totalAvcPackSizeGB = 0) {
         source = "AMZN";
     }
 
-    let resBitHdrCodec = [res, bit, hdr, codec].filter(Boolean).join(" ");
+    let resBitHdrCodec = [res, bit, hqTag, hdr, codec].filter(Boolean).join(" ");
 
     // PACK File Logic
     let isPack = /pack/i.test(filename) || /pack/i.test(url);
@@ -256,7 +289,7 @@ function processInput() {
 
     if (!raw) return;
 
-    const lines = raw.split('\n').map(l => l.trim()).filter(l => l);
+    const lines = raw.split('\n').map(l => l.trim()).filter(l => l && !/^my files:?$/i.test(l));
     let entries = [];
     let currentText = "";
     let lastFileText = "";
@@ -283,18 +316,16 @@ function processInput() {
         }
     });
 
-    let isEpisodeSeries = entries.some(e => /S\d{2}E\d{2}|S\d{2}|E\d{2}/i.test(e.file));
+    let isEpisodeSeries = entries.some(e => extractEpisodeKey(e.file) !== "GENERAL");
     let resultOutput = "";
 
     if (isEpisodeSeries) {
         let epGroups = {};
 
         entries.forEach(item => {
-            let epMatch = item.file.match(/S\d{2}E\d{2}|S\d{2}/i);
-            let epKey = epMatch ? epMatch[0].toUpperCase() : "GENERAL";
+            let epKey = extractEpisodeKey(item.file);
             let titleObj = cleanTitle(item.file);
 
-            // Smart Prefix Matching: Checks if an existing group starts with or is contained in this title
             let matchedKey = null;
             for (let existingKey in epGroups) {
                 let [exBase, exEp] = existingKey.split('___');
@@ -317,7 +348,6 @@ function processInput() {
                     items: []
                 };
             } else {
-                // Keep the shorter/cleaner display name if a shorter valid title is found
                 if (titleObj.displayName.length < epGroups[targetKey].title.length) {
                     epGroups[targetKey].title = titleObj.displayName;
                 }
@@ -325,18 +355,26 @@ function processInput() {
             epGroups[targetKey].items.push(item);
         });
 
-        let epOutputs = [];
-        for (let groupKey in epGroups) {
-            let group = epGroups[groupKey];
+        // Sort episodes numerically (e.g. E321 -> E348)
+        const sortedKeys = Object.keys(epGroups).sort((a, b) => {
+            const epA = epGroups[a].epKey;
+            const epB = epGroups[b].epKey;
+            const numA = parseInt(epA.replace(/\D/g, ''), 10);
+            const numB = parseInt(epB.replace(/\D/g, ''), 10);
+            if (!isNaN(numA) && !isNaN(numB) && numA !== numB) return numA - numB;
+            return epA.localeCompare(epB);
+        });
 
+        let epOutputs = sortedKeys.map(groupKey => {
+            let group = epGroups[groupKey];
             let block = `\`${group.title} -${group.epKey}\`\n\n\``;
             group.items.forEach(it => {
                 let label = parseFilename(it.file, it.url, totalAvcSizeGB);
                 block += `${it.url} "${label}"\n`;
             });
-            block = block.trim() + '`';
-            epOutputs.push(block);
-        }
+            return block.trim() + '`';
+        });
+
         resultOutput = epOutputs.join('\n\n---\n\n');
 
     } else {
